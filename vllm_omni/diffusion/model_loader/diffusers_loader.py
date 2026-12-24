@@ -1149,7 +1149,12 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                                 "Online quantization will return each of %d layers to CPU as it is quantized",
                                 marked,
                             )
-                    if load_format == "diffusers":
+                    from vllm_omni.diffusion.elastic_sp import ELASTIC_PEER_WEIGHT_LOAD_ATTR
+
+                    if getattr(self.od_config, ELASTIC_PEER_WEIGHT_LOAD_ATTR, False):
+                        # Elastic SP join: rank 0 broadcasts the weights after startup.
+                        logger.info("Elastic SP: skipping checkpoint read, weights come from a peer rank")
+                    elif load_format == "diffusers":
                         cast(DiffusersAdapterPipeline, model).load_weights()
                     else:
                         if offload_after_quant:

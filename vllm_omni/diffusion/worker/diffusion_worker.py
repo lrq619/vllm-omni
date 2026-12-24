@@ -17,6 +17,7 @@ import queue
 import signal
 import sys
 import threading
+import time
 import traceback
 import uuid
 from collections.abc import Callable, Iterator
@@ -72,6 +73,7 @@ from vllm_omni.diffusion.distributed.parallel_state import (
     model_parallel_is_initialized,
     validate_hccl_overlap_config,
 )
+from vllm_omni.diffusion.elastic_sp import ELASTIC_PEER_WEIGHT_LOAD_ATTR, ELASTIC_RECONFIGURE_MSG
 from vllm_omni.diffusion.forward_context import set_forward_context
 from vllm_omni.diffusion.ipc import (
     DIFFUSION_RPC_RESULT_ENVELOPE,
@@ -2550,6 +2552,40 @@ class WorkerProc:
         """Receive one complete broadcast message without dropping overflow data."""
         return self.mq.dequeue(indefinite=True)
 
+    def _handle_elastic_reconfigure(self, msg: dict[str, Any]) -> None:
+        """Reshape this worker for a new elastic SP degree, or retire it.
+
+        Survivors keep their pipeline in GPU memory, rebuild process groups,
+        optionally broadcast weights to joining ranks, then switch to the new
+        broadcast queue. The executor reads the ack straight from this
+        worker's result queue.
+        """
+        from vllm_omni.diffusion import elastic_sp
+        from vllm_omni.diffusion.distributed.parallel_state import destroy_distributed_env
+
+        t0 = time.perf_counter()
+        new_rank = msg["rank_map"].get(self.gpu_id)
+        self.drain_async_outputs()
+        worker = self.worker.worker
+        if new_rank is None:
+            current_omni_platform.synchronize()
+            destroy_distributed_env()
+            logger.info("Worker %s: retired by elastic SP reconfigure", self.gpu_id)
+            self._enqueue_result({"type": elastic_sp.ELASTIC_ACK_MSG, "rank": self.gpu_id, "retired": True})
+            self._running = False
+            return
+
+        timings = elastic_sp.reshape_worker(
+            worker, msg["world_size"], new_rank, msg["master_port"], msg["pg_name_offset"]
+        )
+        if msg.get("send_weights"):
+            timings.update(elastic_sp.broadcast_pipeline_weights(worker.model_runner.pipeline, src=0))
+        self.mq = MessageQueue.create_from_handle(msg["broadcast_handle"], new_rank)
+        self.gpu_id = new_rank
+        timings["worker_total_s"] = time.perf_counter() - t0
+        logger.info("Worker %s: elastic SP reconfigure to world_size=%d done: %s", new_rank, msg["world_size"], timings)
+        self._enqueue_result({"type": elastic_sp.ELASTIC_ACK_MSG, "rank": new_rank, "timings": timings})
+
     def _worker_busy_loop(self) -> None:
         """Main busy loop for Multiprocessing Workers."""
         logger.info(f"Worker {self.gpu_id} ready to receive requests via shared memory")
@@ -2648,6 +2684,10 @@ class WorkerProc:
                 self._running = False
                 continue
 
+            elif isinstance(msg, dict) and msg.get("type") == ELASTIC_RECONFIGURE_MSG:
+                self._handle_elastic_reconfigure(msg)
+                continue
+
             else:
                 # Handle direct generation requests.
                 try:
@@ -2731,6 +2771,10 @@ class WorkerProc:
                 worker_extension_cls=worker_extension_cls,
                 custom_pipeline_args=custom_pipeline_args,
             )
+            if getattr(od_config, ELASTIC_PEER_WEIGHT_LOAD_ATTR, False):
+                from vllm_omni.diffusion.elastic_sp import broadcast_pipeline_weights
+
+                broadcast_pipeline_weights(worker_proc.worker.worker.model_runner.pipeline, src=0)
             logger.info(f"Worker {rank}: Scheduler loop started.")
             pipe_writer.send(
                 {

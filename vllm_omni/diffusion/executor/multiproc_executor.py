@@ -431,6 +431,10 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
         sentinels = [p.sentinel for p in self._processes]
         if not sentinels:
             return
+        # Elastic SP replaces the worker set; a monitor from an older
+        # generation must not treat a planned retirement as a crash.
+        self._monitor_gen = getattr(self, "_monitor_gen", 0) + 1
+        monitor_gen = self._monitor_gen
 
         def _monitor() -> None:
             try:
@@ -438,7 +442,7 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
             except OSError:
                 return
 
-            if self._closed:
+            if self._closed or monitor_gen != self._monitor_gen:
                 return
 
             dead = [p for p in self._processes if p.sentinel in finished]
@@ -475,6 +479,150 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
 
         t = threading.Thread(target=_monitor, daemon=True, name="diffusion-worker-monitor")
         t.start()
+
+    def elastic_reconfigure(self, new_num_gpus: int, timeout: float = 900.0) -> dict[str, Any]:
+        """Change the Ulysses SP degree of the live worker group (SPOTLIGHT elastic SP).
+
+        Ranks ``[0, min(old, new))`` survive and reshape in place. Shrinking
+        retires the trailing ranks. Growing spawns new ranks that skip the
+        checkpoint read and receive weights from rank 0. The engine and its
+        scheduler stay up; the caller must invoke this between batches.
+        """
+        import copy
+
+        from vllm.utils.network_utils import get_open_port
+
+        from vllm_omni.diffusion import elastic_sp
+
+        self._ensure_open()
+        elastic_sp.check_elastic_supported(self.od_config)
+        old_n = len(self._processes)
+        if new_num_gpus == old_n:
+            return {"noop": True}
+        t0 = time.perf_counter()
+        timings: dict[str, Any] = {"old_world_size": old_n, "new_world_size": new_num_gpus}
+
+        from vllm_omni.diffusion.distributed.parallel_state import ELASTIC_PG_NAME_OFFSET_ENV
+
+        master_port = get_open_port()
+        self._elastic_generation = getattr(self, "_elastic_generation", 0) + 1
+        pg_name_offset = 1000 * self._elastic_generation
+        new_mq = self._init_broadcast_queue(new_num_gpus)
+        new_handle = new_mq.export_handle()
+
+        # The ack is read straight from the survivors' result queues.
+        pumps_were_running = self._pump_running
+        if pumps_were_running:
+            self._pump_stop.set()
+            for thread in getattr(self, "_result_pump_threads", []):
+                thread.join()
+            self._pump_running = False
+        self._monitor_gen = getattr(self, "_monitor_gen", 0) + 1
+
+        survivors = list(range(min(old_n, new_num_gpus)))
+        retiring = self._processes[new_num_gpus:]
+        msg = {
+            "type": elastic_sp.ELASTIC_RECONFIGURE_MSG,
+            "world_size": new_num_gpus,
+            "rank_map": {r: r for r in survivors},
+            "master_port": master_port,
+            "pg_name_offset": pg_name_offset,
+            "broadcast_handle": new_handle,
+            "send_weights": new_num_gpus > old_n,
+        }
+        assert self._broadcast_mq is not None
+        self._broadcast_mq.enqueue(msg)
+
+        new_processes: list[mp.Process] = []
+        new_result_handles: list[Handle] = []
+        new_events = []
+        if new_num_gpus > old_n:
+            join_config = copy.copy(self.od_config)
+            join_config.parallel_config = copy.deepcopy(self.od_config.parallel_config)
+            elastic_sp.set_ulysses_degree(join_config, new_num_gpus)
+            join_config.master_port = master_port
+            setattr(join_config, elastic_sp.ELASTIC_PEER_WEIGHT_LOAD_ATTR, True)
+            readers = []
+            # Spawned joiners read the name offset from the inherited environment.
+            prev_offset = os.environ.get(ELASTIC_PG_NAME_OFFSET_ENV)
+            os.environ[ELASTIC_PG_NAME_OFFSET_ENV] = str(pg_name_offset)
+            for rank in range(old_n, new_num_gpus):
+                reader, writer = self._mp_context.Pipe(duplex=False)
+                event = self._mp_context.Event()
+                proc = self._mp_context.Process(
+                    target=WorkerProc.worker_main,
+                    args=(
+                        rank,
+                        join_config,
+                        writer,
+                        new_handle,
+                        event,
+                        join_config.worker_extension_cls,
+                        getattr(join_config, "custom_pipeline_args", None),
+                    ),
+                    kwargs={"parent_pid": os.getpid()},
+                    name=f"DiffusionWorker-{rank}",
+                    daemon=True,
+                )
+                proc.start()
+                writer.close()
+                readers.append(reader)
+                new_processes.append(proc)
+                new_events.append(event)
+            if prev_offset is None:
+                os.environ.pop(ELASTIC_PG_NAME_OFFSET_ENV, None)
+            else:
+                os.environ[ELASTIC_PG_NAME_OFFSET_ENV] = prev_offset
+            t_spawned = time.perf_counter()
+            for rank, reader in zip(range(old_n, new_num_gpus), readers):
+                if not reader.poll(timeout):
+                    raise TimeoutError(f"Elastic SP: joining rank {rank} did not become ready")
+                data = reader.recv()
+                reader.close()
+                if data.get("status") != "ready":
+                    raise RuntimeError(f"Elastic SP: joining rank {rank} failed to initialize")
+                new_result_handles.append(data["result_handle"])
+            timings["joiner_ready_s"] = time.perf_counter() - t_spawned
+
+        survivor_timings = []
+        for rank in range(old_n):
+            ack = self._result_mqs[rank].dequeue(timeout=timeout)
+            if not (isinstance(ack, dict) and ack.get("type") == elastic_sp.ELASTIC_ACK_MSG):
+                raise RuntimeError(f"Elastic SP: unexpected reply from rank {rank}: {ack!r}")
+            if rank < new_num_gpus:
+                survivor_timings.append(ack.get("timings"))
+        timings["acks_s"] = time.perf_counter() - t0
+
+        # Survivors are ready; reap retired processes off the critical path.
+        def _reap(procs: list[mp.Process]) -> None:
+            for proc in procs:
+                proc.join(timeout=60)
+                if proc.is_alive():
+                    proc.kill()
+
+        if retiring:
+            threading.Thread(target=_reap, args=(retiring,), daemon=True, name="elastic-sp-reaper").start()
+        timings["survivors"] = survivor_timings
+
+        self._processes = self._processes[:new_num_gpus] + new_processes
+        self.wake_events = self.wake_events[:new_num_gpus] + new_events
+        self._result_mqs = self._result_mqs[:new_num_gpus] + [
+            self._init_result_queue(handle) for handle in new_result_handles
+        ]
+        self._result_mq = self._result_mqs[0]
+        self._broadcast_mq = new_mq
+        if self._shutdown_cleaner is not None:
+            self._shutdown_cleaner.broadcast_mq = new_mq
+            self._shutdown_cleaner.num_workers = new_num_gpus
+            self._shutdown_cleaner.processes = self._processes
+        elastic_sp.set_ulysses_degree(self.od_config, new_num_gpus)
+
+        if pumps_were_running:
+            self._start_result_pump()
+        self._start_worker_monitor()
+        timings["total_s"] = time.perf_counter() - t0
+        logger.info("Elastic SP reconfigure %d -> %d GPUs: %s", old_n, new_num_gpus, timings)
+        return timings
 
     def _fail_closed_on_dp_wave_timeout(self, exc: TimeoutError) -> None:
         """Shut down every rank after a partial DP wave times out.

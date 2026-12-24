@@ -30,6 +30,7 @@ If you only need to use the distributed environment without model parallelism,
 """
 
 import inspect
+import os
 import sys
 from math import prod
 
@@ -53,6 +54,9 @@ env_info = envs.PACKAGES_CHECKER.get_packages_info()
 HAS_FLASH_ATTN = env_info["has_flash_attn"]
 
 logger = init_logger(__name__)
+
+# Offset added to torch's process-group name counter (see init_distributed_environment).
+ELASTIC_PG_NAME_OFFSET_ENV = "VLLM_OMNI_ELASTIC_PG_NAME_OFFSET"
 
 
 _WORLD: GroupCoordinator | None = None
@@ -463,6 +467,12 @@ def init_distributed_environment(
             world_size=world_size,
             rank=rank,
         )
+        # Elastic SP rebuilds the groups inside a live process. torch restarts
+        # group naming after destroy, but symmetric memory keeps per-name
+        # state, so each elastic generation takes its own name range.
+        name_offset = int(os.environ.get(ELASTIC_PG_NAME_OFFSET_ENV, "0"))
+        if name_offset:
+            torch.distributed.distributed_c10d._world.group_count += name_offset
         device_id = torch.distributed.get_rank() % current_omni_platform.get_device_count()
         current_omni_platform.set_device(current_omni_platform.get_torch_device(device_id))
     # set the local rank
