@@ -96,6 +96,8 @@ def main():
     p.add_argument("--enforce-eager", action="store_true")
     p.add_argument("--a2a-backend", default="nccl", help="Ulysses all-to-all: nccl, copy_engine or auto")
     p.add_argument("--skip-restart-baseline", action="store_true")
+    p.add_argument("--async-sp", action="store_true", help="Serve requests while preparing each grow")
+    p.add_argument("--preload", action="store_true", help="Pre-import a CPU standby for async grow")
     p.add_argument("--out", required=True)
     args = p.parse_args()
     out_dir = Path(args.out)
@@ -106,19 +108,40 @@ def main():
     engine = make_engine(args.model, 2, args.enforce_eager, args.a2a_backend)
     log.append({"phase": "cold_start_sp2", "engine_start_s": round(time.perf_counter() - t0, 2)})
     print(json.dumps(log[-1]), flush=True)
+    if args.preload:
+        engine.executor.preload_elastic_worker()
     ref2 = phase(engine, args, "sp2_initial", log)
 
+    ref1 = None
     for cycle in range(args.cycles):
         for new_sp in (1, 2):
             t = time.perf_counter()
-            timings = engine.executor.elastic_reconfigure(new_sp)
+            overlap = []
+            if args.async_sp:
+                future = engine.elastic_reconfigure_async(new_sp)
+                while new_sp == 2 and not future.done():
+                    assert ref1 is not None
+                    dt, output = generate(engine, args, seed=42)
+                    img = to_numpy(output)
+                    if not (np.array_equal(img, ref1) or np.array_equal(img, ref2)):
+                        raise AssertionError("Request spanning a handoff differs from both reference outputs")
+                    overlap.append(dt)
+                timings = future.result()
+                timings["concurrent_request_s"] = overlap
+            else:
+                timings = engine.executor.elastic_reconfigure(new_sp)
             wall = time.perf_counter() - t
             rec = {"phase": f"reconfigure_c{cycle}_to_sp{new_sp}", "wall_s": round(wall, 3), "timings": timings}
             print(json.dumps(rec, default=float), flush=True)
             log.append(rec)
             img = phase(engine, args, f"sp{new_sp}_after_c{cycle}", log, ref=ref2)
             if cycle == 0 and new_sp == 1:
+                ref1 = img
                 np.save(out_dir / "img_sp1.npy", img)
+            elif args.async_sp:
+                np.testing.assert_array_equal(img, ref2 if new_sp == 2 else ref1)
+            if args.preload and new_sp == 2 and cycle + 1 < args.cycles:
+                engine.executor.preload_elastic_worker()
 
     engine.close()
     if not args.skip_restart_baseline:

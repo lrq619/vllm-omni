@@ -18,15 +18,40 @@ engine.executor.elastic_reconfigure(2)            # 扩容 1→2
 - 必须设置 `ulysses_a2a_backend="nccl"`，原因见第 5 节。
 - 检查在 `check_elastic_supported` 中完成，不满足条件时直接抛 `ValueError`。
 
-切换是同步调用，需要在请求之间进行。目前没有 HTTP 接口，只能离线调用，见下文的 bench 脚本。
+上面是同步接口，只能在请求之间调用。异步接口通过 engine 调度，不要和同步调用交叉使用：
+
+```python
+engine.executor.preload_elastic_worker()  # 可选：提前 import，不构建 GPU 模型
+shrink = engine.elastic_reconfigure_async(1)
+# 控制线程等待；服务线程可以继续提交请求
+shrink.result()
+# 收到 GPU 可用通知后
+grow = engine.elastic_reconfigure_async(2)
+# 此时可以继续使用 SP1 推理
+timings = grow.result()
+```
+
+返回 concurrent.futures.Future；在 asyncio 中用 await asyncio.wrap_future(grow)。
+仅支持单机 MP、request mode、纯 NCCL Ulysses SP1↔2，目标卡必须在原进程的可见设备列表内。
+每次只能有一个切换；预加载的解释器在一次扩容时消耗，下次需要时重新预加载。
+从正常服务调用不会打断执行中的 batch。实验里主动中断去噪是独立的 Figure 13 补丁，非服务默认行为。
+
+**异步切换的实测**见 [Figure 13 报告](figure13_results/README.md)。下文历史数据对应旧版同步实现。
 
 ## 2. 设计
+
+异步扩容先在新 GPU 上建立私有单卡组，构建模型、预热 NCCL，再让调度线程在 batch 边界
+提交切换。私有组 rank=0 不代表本地 GPU 0。新旧 rank 都执行 reshape，复用同一 Ulysses
+通信组完成权重广播、注意力交换与输出 gather。异步缩容在当前 batch 完成后提交，
+结果线程排空旧输出并在收到 ACK 后退出，退役进程由后台线程回收。
+各次重配使用独立的本机 FileStore，避免多个实例同时探测并释放同一 TCP 端口。
+准备失败不改变原工作组；合组中途失败则关闭引擎，防止向不完整的组继续发请求。
 
 编号规则：rank `[0, min(old, new))` 是存活 rank，原地重配；多出来的 rank 退役，新增的 rank 由新进程加入。
 
 **缩容（N→M）**
 
-1. executor 通过旧的任务队列（broadcast MessageQueue）下发 `elastic_reconfigure` 消息。消息包含新的 world_size、新 master_port、通信组名偏移和新任务队列的 handle。
+1. executor 通过旧的任务队列（broadcast MessageQueue）下发 `elastic_reconfigure` 消息。消息包含新的 world_size、rendezvous 地址、通信组名偏移和新任务队列的 handle。
 2. 退役 rank：同步一次，然后 `destroy_distributed_env()`，回 ack，退出主循环。它的进程在后台线程中回收，不阻塞切换。
 3. 存活 rank 执行 `reshape_worker`：
    1. 卸载 SP 钩子。
@@ -113,12 +138,11 @@ python reproduce/spotlight/elastic_sp_bench.py --model /path/to/Qwen-Image \
 - **不支持 copy-engine all-to-all**：扩容后，两个 rank 都会卡在 `torch.distributed._symmetric_memory.rendezvous` 里（`a2a_permute._get_symm_buffer`）。推测与重建进程组后 torch 内部残留的对称内存状态有关，根因未查明。NCCL 后端在本负载下不慢：SP2 稳态 3.90s，copy-engine 为 4.0s。
 - **重新编译**：每次切换都要 `torch._dynamo.reset()`，切换后第一条请求多出约 2s（SP1）或 10–18s（SP2）。
 - 只处理有提前通知的优雅抢占，GPU 被直接回收的情况没有处理。
-- 没有 HTTP/API 接口，只能通过 `engine.executor.elastic_reconfigure` 离线调用。
-- 没有新增单元测试。现有 worker/executor 单测（103 个）通过。
+- 没有 HTTP 接口。异步控制通过 Python engine 发起；测试见 [test_async_elastic_sp.py](../../tests/diffusion/test_async_elastic_sp.py)。
 
 ## 6. 后续优化方向
 
-- **预热备用进程 / 两阶段加入**：新进程的启动、import 和构建模型（约 24s）放到后台完成，存活 rank 只在最后建通信组和广播权重时停顿。预计扩容停顿可以降到 1–2s，这个数是估算，未实测。
+- **扩容后第一条请求**：进一步减少新进程首次执行算子的冷启动。
 - **构建模型时跳过参数初始化**：用 meta device 加 `to_empty`，可以省掉大部分 10.5s 的构建时间，反正权重之后会被广播覆盖。
-- **缩短缩容时间**：缩短结果线程的出队超时，或改为主动唤醒线程，可以省掉缩容中约 1s 的等待。
+- **缩短缩容时间**：进一步分析通信组销毁时间。
 - **减少重新编译**：探索在切换后复用编译缓存，或者提前编译好各个 SP 度数的版本。

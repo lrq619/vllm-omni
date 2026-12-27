@@ -1,0 +1,85 @@
+[
+ {
+  "phase": "cold_start_sp2",
+  "engine_start_s": 57.99
+ },
+ {
+  "phase": "sp2_initial",
+  "first_request_s": 6.101,
+  "steady_mean_s": 4.447,
+  "steady": [
+   4.447
+  ]
+ },
+ {
+  "phase": "reconfigure_c0_to_sp1",
+  "wall_s": 0.687,
+  "timings": {
+   "old_world_size": 2,
+   "new_world_size": 1,
+   "acks_s": 0.6809430830035126,
+   "survivors": [
+    {
+     "unhook_s": 0.0003733140038093552,
+     "rebuild_groups_s": 0.6626967569900444,
+     "rehook_s": 0.011229208001168445,
+     "worker_total_s": 0.6766412520082667
+    }
+   ],
+   "total_s": 0.6858976689982228,
+   "prepare_s": 8.004004484973848e-06,
+   "elapsed_s": 0.68617098100367,
+   "concurrent_request_s": []
+  }
+ },
+ {
+  "phase": "sp1_after_c0",
+  "first_request_s": 4.389,
+  "steady_mean_s": 4.387,
+  "steady": [
+   4.387
+  ],
+  "max_abs_diff_vs_ref": 0.90234375,
+  "mean_abs_diff_vs_ref": 0.02113177813589573
+ },
+ {
+  "phase": "reconfigure_c0_to_sp2",
+  "wall_s": 23.913,
+  "timings": {
+   "old_world_size": 1,
+   "new_world_size": 2,
+   "joiner_ready_s": 1.0086687489965698,
+   "acks_s": 1.011069275002228,
+   "survivors": [
+    {
+     "unhook_s": 0.00043823001033160836,
+     "rebuild_groups_s": 0.24364903499372303,
+     "rehook_s": 0.00493707500572782,
+     "weight_broadcast_s": 0.7111117219901644,
+     "weight_bytes": 56345820774.0,
+     "worker_total_s": 1.008390393006266
+    }
+   ],
+   "total_s": 1.016891178995138,
+   "prepare_s": 13.304200857994147,
+   "elapsed_s": 18.66343200398842,
+   "concurrent_request_s": [
+    4.413462287993752,
+    4.396664015992428,
+    4.407819718995597,
+    4.383129752008244,
+    6.223566380998818
+   ]
+  }
+ },
+ {
+  "phase": "sp2_after_c0",
+  "first_request_s": 6.213,
+  "steady_mean_s": 4.466,
+  "steady": [
+   4.466
+  ],
+  "max_abs_diff_vs_ref": 0.0,
+  "mean_abs_diff_vs_ref": 0.0
+ }
+]

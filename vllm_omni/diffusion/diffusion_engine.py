@@ -211,6 +211,7 @@ class _RpcTask:
     unique_reply_rank: int | None
     future: concurrent.futures.Future = field(default_factory=concurrent.futures.Future)
     interaction_state: SchedulerRequestState | None = None
+    local_control: Callable[[], Any] | None = None
 
 
 @dataclass
@@ -518,6 +519,7 @@ class DiffusionEngine:
             else:
                 self._request_cancellations = RequestCancellationRegistry()
         self._rpc_queue: queue.Queue[_RpcTask] = queue.Queue()
+        self._elastic_lock = threading.Lock()
         # pause_scheduler(mode="keep"): no new batch is scheduled while set.
         self._scheduling_paused = False
         self._streaming_playback = {}
@@ -1231,7 +1233,9 @@ class DiffusionEngine:
                 # has since been reused. No worker state remains to update.
                 try_set_result(fut, None)
                 return
-            if task.method == "pause_scheduler":
+            if task.local_control is not None:
+                result = task.local_control()
+            elif task.method == "pause_scheduler":
                 self._run_pause_barrier(remaining)
             elif task.method == "resume_scheduler":
                 self._open_scheduling_gate()
@@ -2205,6 +2209,72 @@ class DiffusionEngine:
             if output.error:
                 raise RuntimeError(f"Dummy run failed: {output.error}")
         return True
+
+    def elastic_reconfigure_async(self, degree: int, timeout: float = 900.0) -> concurrent.futures.Future:
+        """Request an SP1/2 transition without interrupting an executing batch.
+
+        Prepare the new rank off the serving path. Only the final switch
+        executes on the scheduler thread (under the RPC lock for sync use).
+        """
+        from vllm_omni.diffusion.executor.multiproc_executor import MultiprocDiffusionExecutor
+
+        executor = self.executor
+        if not isinstance(executor, MultiprocDiffusionExecutor) or self.step_execution:
+            raise ValueError("Async elastic SP requires request-mode multiprocessing")
+        if degree not in (1, 2) or self.od_config.num_gpus not in (1, 2):
+            raise ValueError("Async elastic SP supports SP1 and SP2 only")
+        if not self._elastic_lock.acquire(blocking=False):
+            raise RuntimeError("An elastic SP transition is already in progress")
+        future: concurrent.futures.Future = concurrent.futures.Future()
+        future.set_running_or_notify_cancel()
+
+        def transition():
+            standby = None
+            started = time.monotonic()
+
+            def commit():
+                try:
+                    return executor.elastic_reconfigure(degree, timeout, standby=standby)
+                except Exception as exc:
+                    # A partial group handoff cannot safely dispatch more work.
+                    self._fail_engine(exc)
+                    raise
+
+            try:
+                if degree == 2 and self.od_config.num_gpus == 1:
+                    standby = executor.prepare_elastic_grow(timeout)
+                prepared = time.monotonic()
+                task = _RpcTask("elastic_reconfigure", (), None, None, None, local_control=commit)
+                with self._cv:
+                    if self._closed or (self.stop_event is not None and self.stop_event.is_set()):
+                        raise RuntimeError("DiffusionEngine is closed")
+                    if self._loop_started:
+                        self._rpc_queue.put(task)
+                        self._cv.notify_all()
+                    else:
+                        self._run_rpc_task(task)
+                result = task.future.result()
+                result["prepare_s"] = prepared - started
+                result["elapsed_s"] = time.monotonic() - started
+            finally:
+                if standby is not None:
+                    executor.release_standby(standby)
+
+            return result
+
+        def run():
+            try:
+                try:
+                    result = transition()
+                finally:
+                    self._elastic_lock.release()
+            except BaseException as exc:
+                future.set_exception(exc)
+            else:
+                future.set_result(result)
+
+        threading.Thread(target=run, daemon=True, name="ElasticSP").start()
+        return future
 
     def _submit_rpc(
         self,

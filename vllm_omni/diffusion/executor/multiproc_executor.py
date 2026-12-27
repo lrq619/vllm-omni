@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import copy
 import multiprocessing as mp
 import multiprocessing.connection
 import os
@@ -30,6 +31,7 @@ from vllm_omni.diffusion.data import (
     DiffusionOutput,
     uses_rank_local_dp_concurrency,
 )
+from vllm_omni.diffusion.elastic_sp import ELASTIC_ACK_MSG
 from vllm_omni.diffusion.executor.abstract import DiffusionExecutor
 from vllm_omni.diffusion.executor.async_output_cache import AsyncOutputFutureMixin
 from vllm_omni.diffusion.ipc import DIFFUSION_RPC_RESULT_ENVELOPE, unpack_diffusion_output_shm
@@ -128,6 +130,32 @@ class _ExecutorShutdownCleaner:
                 )
 
 
+@dataclass
+class _Standby:
+    process: mp.Process
+    pipe: multiprocessing.connection.Connection
+    event: Event
+    mq: MessageQueue
+
+    def start(self) -> None:
+        # Linux PR_SET_PDEATHSIG tracks the spawning thread. A short-lived
+        # RPC thread must not become the new worker's parent.
+        started: concurrent.futures.Future = concurrent.futures.Future()
+        proc = self.process
+
+        def supervise():
+            try:
+                proc.start()
+            except BaseException as exc:
+                started.set_exception(exc)
+                return
+            started.set_result(None)
+            multiprocessing.connection.wait([proc.sentinel])
+
+        threading.Thread(target=supervise, daemon=True, name="ElasticSPParent").start()
+        started.result()
+
+
 class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
     uses_multiproc: bool = True
 
@@ -137,6 +165,8 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
 
     def _init_executor(self) -> None:
         self._processes: list[mp.Process] = []
+        self._standby_lock = threading.Lock()
+        self._preloaded: _Standby | None = None
         self._closed = False
         self._is_failed = False
         self._failure_callbacks: list[Callable[[], None]] = []
@@ -480,7 +510,85 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
         t = threading.Thread(target=_monitor, daemon=True, name="diffusion-worker-monitor")
         t.start()
 
-    def elastic_reconfigure(self, new_num_gpus: int, timeout: float = 900.0) -> dict[str, Any]:
+    def preload_elastic_worker(self) -> None:
+        """Optionally import a spare interpreter before the next GPU arrives."""
+        with self._standby_lock:
+            self._ensure_open()
+            if self._preloaded is None:
+                self._preloaded = self._spawn_standby()
+
+    def _spawn_standby(self) -> _Standby:
+        from vllm_omni.diffusion import elastic_sp
+
+        elastic_sp.check_elastic_supported(self.od_config)
+        config = copy.copy(self.od_config)
+        config.parallel_config = copy.deepcopy(config.parallel_config)
+        elastic_sp.set_ulysses_degree(config, 1)
+        setattr(config, elastic_sp.ELASTIC_PEER_WEIGHT_LOAD_ATTR, True)
+        setattr(config, "_elastic_standby", True)
+        mq = self._init_broadcast_queue(2)
+        parent, child = self._mp_context.Pipe()
+        event = self._mp_context.Event()
+        proc = self._mp_context.Process(
+            target=WorkerProc.worker_main,
+            args=(
+                1,
+                config,
+                child,
+                mq.export_handle(),
+                event,
+                config.worker_extension_cls,
+                getattr(config, "custom_pipeline_args", None),
+            ),
+            kwargs={"parent_pid": os.getpid()},
+            name="DiffusionWorker-1",
+            daemon=True,
+        )
+        standby = _Standby(proc, parent, event, mq)
+        try:
+            standby.start()
+        except BaseException:
+            parent.close()
+            raise
+        finally:
+            child.close()
+        return standby
+
+    def prepare_elastic_grow(self, timeout: float) -> _Standby:
+        """Prepare SP1→2 independently of the live RPC and result queues."""
+        from vllm_omni.diffusion.elastic_sp import new_rendezvous
+
+        with self._standby_lock:
+            self._ensure_open()
+            if len(self._processes) != 1:
+                raise ValueError("Standby preparation requires one live rank")
+            standby = self._preloaded or self._spawn_standby()
+            self._preloaded = None
+        try:
+            standby.pipe.send(new_rendezvous())
+            deadline = time.monotonic() + timeout
+            while not standby.pipe.poll(0.1):
+                self._ensure_open()
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("Elastic SP standby preparation timed out")
+            if standby.pipe.recv().get("status") != "prepared":
+                raise RuntimeError("Unexpected standby response")
+            return standby
+        except BaseException:
+            self.release_standby(standby)
+            raise
+
+    def release_standby(self, standby: _Standby) -> None:
+        standby.pipe.close()
+        proc = standby.process
+        if proc not in self._processes and proc.pid is not None:
+            if proc.is_alive():
+                proc.kill()
+            proc.join(timeout=5)
+
+    def elastic_reconfigure(
+        self, new_num_gpus: int, timeout: float = 900.0, *, standby: _Standby | None = None
+    ) -> dict[str, Any]:
         """Change the Ulysses SP degree of the live worker group (SPOTLIGHT elastic SP).
 
         Ranks ``[0, min(old, new))`` survive and reshape in place. Shrinking
@@ -488,15 +596,15 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
         checkpoint read and receive weights from rank 0. The engine and its
         scheduler stay up; the caller must invoke this between batches.
         """
-        import copy
-
-        from vllm.utils.network_utils import get_open_port
-
         from vllm_omni.diffusion import elastic_sp
 
         self._ensure_open()
         elastic_sp.check_elastic_supported(self.od_config)
         old_n = len(self._processes)
+        if new_num_gpus < 1:
+            raise ValueError("Elastic SP requires at least one GPU")
+        if standby and (old_n != 1 or new_num_gpus != 2 or not standby.process.is_alive()):
+            raise RuntimeError("Invalid or dead SP2 standby")
         if new_num_gpus == old_n:
             return {"noop": True}
         t0 = time.perf_counter()
@@ -504,19 +612,17 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
 
         from vllm_omni.diffusion.distributed.parallel_state import ELASTIC_PG_NAME_OFFSET_ENV
 
-        master_port = get_open_port()
+        rendezvous = elastic_sp.new_rendezvous()
         self._elastic_generation = getattr(self, "_elastic_generation", 0) + 1
         pg_name_offset = 1000 * self._elastic_generation
-        new_mq = self._init_broadcast_queue(new_num_gpus)
+        new_mq = standby.mq if standby else self._init_broadcast_queue(new_num_gpus)
         new_handle = new_mq.export_handle()
 
-        # The ack is read straight from the survivors' result queues.
+        # Each pump exits on its own ordered ACK, after draining prior
+        # async outputs. No polling timeout on the serving critical path.
         pumps_were_running = self._pump_running
         if pumps_were_running:
-            self._pump_stop.set()
-            for thread in getattr(self, "_result_pump_threads", []):
-                thread.join()
-            self._pump_running = False
+            self._elastic_acks = queue.Queue()
         self._monitor_gen = getattr(self, "_monitor_gen", 0) + 1
 
         survivors = list(range(min(old_n, new_num_gpus)))
@@ -525,10 +631,11 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
             "type": elastic_sp.ELASTIC_RECONFIGURE_MSG,
             "world_size": new_num_gpus,
             "rank_map": {r: r for r in survivors},
-            "master_port": master_port,
+            "rendezvous": rendezvous,
             "pg_name_offset": pg_name_offset,
             "broadcast_handle": new_handle,
             "send_weights": new_num_gpus > old_n,
+            "prepared_grow": standby is not None,
         }
         assert self._broadcast_mq is not None
         self._broadcast_mq.enqueue(msg)
@@ -536,11 +643,25 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
         new_processes: list[mp.Process] = []
         new_result_handles: list[Handle] = []
         new_events = []
-        if new_num_gpus > old_n:
+        if standby:
+            standby.pipe.send((rendezvous, pg_name_offset))
+            deadline = time.monotonic() + timeout
+            while not standby.pipe.poll(0.1):
+                self.check_health()
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("Timed out joining prepared SP2 rank")
+            data = standby.pipe.recv()
+            if data.get("status") != "ready":
+                raise RuntimeError("Prepared SP2 rank failed to join")
+            new_result_handles.append(data["result_handle"])
+            new_processes.append(standby.process)
+            new_events.append(standby.event)
+            timings["joiner_ready_s"] = time.perf_counter() - t0
+        elif new_num_gpus > old_n:
             join_config = copy.copy(self.od_config)
             join_config.parallel_config = copy.deepcopy(self.od_config.parallel_config)
             elastic_sp.set_ulysses_degree(join_config, new_num_gpus)
-            join_config.master_port = master_port
+            setattr(join_config, "_elastic_rendezvous", rendezvous)
             setattr(join_config, elastic_sp.ELASTIC_PEER_WEIGHT_LOAD_ATTR, True)
             readers = []
             # Spawned joiners read the name offset from the inherited environment.
@@ -585,12 +706,33 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
             timings["joiner_ready_s"] = time.perf_counter() - t_spawned
 
         survivor_timings = []
-        for rank in range(old_n):
-            ack = self._result_mqs[rank].dequeue(timeout=timeout)
+        deadline = time.monotonic() + timeout
+        awaiting = set(range(old_n))
+        while awaiting:
+            rank = min(awaiting)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"Elastic SP: missing ACKs from {awaiting}")
+            try:
+                if pumps_were_running:
+                    ack = self._elastic_acks.get(timeout=min(remaining, 0.25))
+                else:
+                    ack = self._result_mqs[rank].dequeue(timeout=min(remaining, 0.25))
+            except (queue.Empty, TimeoutError):
+                for pending in awaiting:
+                    proc = self._processes[pending]
+                    if not proc.is_alive() and (pending in survivors or proc.exitcode != 0):
+                        raise RuntimeError(f"Elastic SP: rank {pending} exited before ACK ({proc.exitcode})") from None
+                continue
             if not (isinstance(ack, dict) and ack.get("type") == elastic_sp.ELASTIC_ACK_MSG):
                 raise RuntimeError(f"Elastic SP: unexpected reply from rank {rank}: {ack!r}")
-            if rank < new_num_gpus:
+            awaiting.remove(ack["rank"])
+            if not ack.get("retired"):
                 survivor_timings.append(ack.get("timings"))
+        if pumps_were_running:
+            for thread in self._result_pump_threads:
+                thread.join()
+            self._pump_running = False
         timings["acks_s"] = time.perf_counter() - t0
 
         # Survivors are ready; reap retired processes off the critical path.
@@ -1095,6 +1237,9 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
                 continue
 
             if not isinstance(msg, AsyncDiffusionOutput):
+                if isinstance(msg, dict) and msg.get("type") == ELASTIC_ACK_MSG:
+                    self._elastic_acks.put(msg)
+                    return
                 # Non-async message: place into the sync buffer for
                 # collective_rpc() to consume via Path 2.
                 self._sync_result_buffer.put(msg)
@@ -1265,6 +1410,11 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
 
     def shutdown(self) -> None:
         self._closed = True
+        if hasattr(self, "_standby_lock"):
+            with self._standby_lock:
+                if self._preloaded is not None:
+                    self.release_standby(self._preloaded)
+                    self._preloaded = None
         self._pump_stop.set()
         cleaner = self._shutdown_cleaner
         try:

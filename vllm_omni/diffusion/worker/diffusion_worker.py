@@ -2165,6 +2165,8 @@ class WorkerProc:
             worker_extension_cls=worker_extension_cls,
             custom_pipeline_args=custom_pipeline_args,
             base_worker_class=base_worker_class,
+            rank=0 if getattr(od_config, "_elastic_standby", False) else gpu_id,
+            distributed_init_method=getattr(od_config, "_elastic_rendezvous", None),
         )
         return wrapper
 
@@ -2576,7 +2578,12 @@ class WorkerProc:
             return
 
         timings = elastic_sp.reshape_worker(
-            worker, msg["world_size"], new_rank, msg["master_port"], msg["pg_name_offset"]
+            worker,
+            msg["world_size"],
+            new_rank,
+            msg["rendezvous"],
+            msg["pg_name_offset"],
+            prepared_grow=msg.get("prepared_grow", False),
         )
         if msg.get("send_weights"):
             timings.update(elastic_sp.broadcast_pipeline_weights(worker.model_runner.pipeline, src=0))
@@ -2737,6 +2744,13 @@ class WorkerProc:
 
         from vllm_omni.plugins import load_omni_general_plugins
 
+        if getattr(od_config, "_elastic_standby", False):
+            # The controller only grants the device after the spot recovery.
+            try:
+                setattr(od_config, "_elastic_rendezvous", pipe_writer.recv())
+            except EOFError:
+                return
+
         # Spawned workers do not inherit the API server's logging setup.
         # Preserve the vLLM environment's logging switch and custom config;
         # an explicit environment level takes precedence over the stage level.
@@ -2771,6 +2785,20 @@ class WorkerProc:
                 worker_extension_cls=worker_extension_cls,
                 custom_pipeline_args=custom_pipeline_args,
             )
+            if getattr(od_config, "_elastic_standby", False):
+                # Build on the new local GPU in a private singleton world. No
+                # collective touches the serving group until the handoff.
+                from vllm_omni.diffusion.elastic_sp import reshape_worker
+
+                # Force the new process to load NCCL kernels before rank 0
+                # stops serving. This group is still private to the joiner.
+                token = torch.ones(1, device=worker_proc.worker.worker.device)
+                torch.distributed.all_reduce(token)
+                current_omni_platform.synchronize()
+                pipe_writer.send({"status": "prepared"})
+                rendezvous, offset = pipe_writer.recv()
+                del od_config._elastic_standby
+                reshape_worker(worker_proc.worker.worker, 2, rank, rendezvous, offset, prepared_grow=True)
             if getattr(od_config, ELASTIC_PEER_WEIGHT_LOAD_ATTR, False):
                 from vllm_omni.diffusion.elastic_sp import broadcast_pipeline_weights
 

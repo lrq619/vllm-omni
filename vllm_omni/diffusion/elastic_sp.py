@@ -24,6 +24,8 @@ from __future__ import annotations
 import hashlib
 import os
 import time
+import uuid
+from multiprocessing.util import get_temp_dir
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -44,6 +46,15 @@ ELASTIC_PEER_WEIGHT_LOAD_ATTR = "_elastic_peer_weight_load"
 ELASTIC_RECONFIGURE_MSG = "elastic_reconfigure"
 ELASTIC_ACK_MSG = "elastic_ack"
 _BROADCAST_BUCKET_BYTES = 256 * 1024 * 1024
+
+
+def new_rendezvous() -> str:
+    """Local MP workers share the parent's private, auto-cleaned temp dir.
+
+    Never reserve a TCP port by probing then closing it: a concurrent engine
+    can acquire it before the survivor has torn down its previous world.
+    """
+    return f"file://{get_temp_dir()}/elastic-{uuid.uuid4().hex}"
 
 
 def check_elastic_supported(od_config: OmniDiffusionConfig) -> None:
@@ -130,7 +141,7 @@ def _reset_cached_topology(model_runner: Any) -> None:
             value._topo_config = None
 
 
-def _reinit_distributed(worker: Any, world_size: int, rank: int, master_port: int, pg_name_offset: int) -> None:
+def _reinit_distributed(worker: Any, world_size: int, rank: int, rendezvous: str, pg_name_offset: int) -> None:
     from vllm_omni.diffusion.distributed.parallel_state import (
         ELASTIC_PG_NAME_OFFSET_ENV,
         destroy_distributed_env,
@@ -139,15 +150,12 @@ def _reinit_distributed(worker: Any, world_size: int, rank: int, master_port: in
     )
 
     destroy_distributed_env()
-    os.environ["MASTER_ADDR"] = "localhost"
-    os.environ["MASTER_PORT"] = str(master_port)
     os.environ["RANK"] = str(rank)
     os.environ["WORLD_SIZE"] = str(world_size)
     os.environ[ELASTIC_PG_NAME_OFFSET_ENV] = str(pg_name_offset)
     worker.rank = rank
-    worker.od_config.master_port = master_port
     init_distributed_environment(
-        world_size=world_size, rank=rank, distributed_init_method="env://", local_rank=worker.local_rank
+        world_size=world_size, rank=rank, distributed_init_method=rendezvous, local_rank=worker.local_rank
     )
     pc = worker.od_config.parallel_config
     initialize_model_parallel(
@@ -160,13 +168,24 @@ def _reinit_distributed(worker: Any, world_size: int, rank: int, master_port: in
         tensor_parallel_size=1,
         pipeline_parallel_size=1,
     )
-    if pc.ulysses_degree > 1 and pc.ulysses_a2a_backend == "copy_engine" and pc.ulysses_mode == "strict":
-        from vllm_omni.diffusion.distributed.a2a_permute import ensure_a2a_permute_available
-
-        ensure_a2a_permute_available()
 
 
-def reshape_worker(worker: Any, world_size: int, rank: int, master_port: int, pg_name_offset: int) -> dict[str, float]:
+def _reuse_ulysses_communicator() -> None:
+    from vllm_omni.diffusion.distributed.parallel_state import get_sp_group
+
+    # In pure Ulysses the attention exchange and the output gather have
+    # identical rank order. Avoid lazy NCCL startup on the first live gather.
+    sp = get_sp_group()
+    if sp.ulysses_group is not sp.device_group:
+        if dist.get_process_group_ranks(sp.ulysses_group) != dist.get_process_group_ranks(sp.device_group):
+            raise RuntimeError("Elastic SP group rank order mismatch")
+        dist.destroy_process_group(sp.ulysses_group)
+        sp.ulysses_group = sp.device_group
+
+
+def reshape_worker(
+    worker: Any, world_size: int, rank: int, rendezvous: str, pg_name_offset: int, *, prepared_grow: bool = False
+) -> dict[str, float]:
     """Re-target a live worker's pipeline at a new Ulysses degree, in place."""
     from vllm_omni.diffusion.registry import _apply_sequence_parallel_if_enabled
 
@@ -183,7 +202,11 @@ def reshape_worker(worker: Any, world_size: int, rank: int, master_port: int, pg
         set_ulysses_degree(od_config, world_size)
         t1 = time.perf_counter()
         timings["unhook_s"] = t1 - t
-        _reinit_distributed(worker, world_size, rank, master_port, pg_name_offset)
+        _reinit_distributed(worker, world_size, rank, rendezvous, pg_name_offset)
+        # Only the prepared path runs reshape on both sides. A synchronous
+        # joiner builds its attention strategies directly in the final group.
+        if prepared_grow:
+            _reuse_ulysses_communicator()
         t2 = time.perf_counter()
         timings["rebuild_groups_s"] = t2 - t1
         rebuild_attention_strategies(pipeline)
@@ -208,8 +231,8 @@ def _named_tensors(pipeline: torch.nn.Module) -> list[tuple[str, torch.Tensor]]:
 
 
 def broadcast_pipeline_weights(pipeline: torch.nn.Module, src: int = 0) -> dict[str, float]:
-    """Broadcast every parameter and buffer of ``pipeline`` from ``src`` over the world group."""
-    from vllm_omni.diffusion.distributed.parallel_state import get_world_group
+    """Broadcast parameters over the same NCCL communicator used for attention."""
+    from vllm_omni.diffusion.distributed.parallel_state import get_sp_group, get_world_group
 
     world = get_world_group()
     named = _named_tensors(pipeline)
@@ -228,7 +251,12 @@ def broadcast_pipeline_weights(pipeline: torch.nn.Module, src: int = 0) -> dict[
 
     torch.accelerator.synchronize()
     t0 = time.perf_counter()
-    dist._broadcast_coalesced(world.device_group, [t for _, t in gpu], _BROADCAST_BUCKET_BYTES, src)
+    # Pure Ulysses spans the world. Reusing its group avoids starting and
+    # tearing down a second NCCL communicator solely for this transfer.
+    sp = get_sp_group()
+    if sp.ulysses_world_size != world.world_size:
+        raise RuntimeError("Elastic weight broadcast requires a world-wide Ulysses group")
+    dist._broadcast_coalesced(sp.ulysses_group, [t for _, t in gpu], _BROADCAST_BUCKET_BYTES, src)
     for _, t in cpu:
         dist.broadcast(t, src=src, group=world.cpu_group)
     torch.accelerator.synchronize()

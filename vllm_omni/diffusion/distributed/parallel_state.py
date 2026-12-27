@@ -473,7 +473,10 @@ def init_distributed_environment(
         name_offset = int(os.environ.get(ELASTIC_PG_NAME_OFFSET_ENV, "0"))
         if name_offset:
             torch.distributed.distributed_c10d._world.group_count += name_offset
-        device_id = torch.distributed.get_rank() % current_omni_platform.get_device_count()
+        # A standby's private world has rank zero even on a nonzero local GPU.
+        device_id = (
+            local_rank if local_rank >= 0 else torch.distributed.get_rank() % current_omni_platform.get_device_count()
+        )
         current_omni_platform.set_device(current_omni_platform.get_torch_device(device_id))
     # set the local rank
     # local_rank is not available in torch ProcessGroup,
